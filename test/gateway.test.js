@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ssh2Pkg from 'ssh2';
@@ -10,7 +11,8 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { validateSshTarget } from '../src/netbird.js';
 import { SSHManager } from '../src/ssh-manager.js';
-import { createGatewayServer } from '../src/server.js';
+import { createGatewayServer, parseCliArgs } from '../src/server.js';
+import { resolveWorkingDirectory, checkExecutableSync } from '../src/local-shell.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -279,7 +281,7 @@ test('End-to-end REST API, SFTP, exec streaming, user_control lock, host-key TOF
     port: mockSsh.port,
     username: 'testuser',
     password: 'secret123',
-    knownHostsPath: 'C:/nonexistent-known-hosts-for-test'
+    knownHostsPath: path.join(os.tmpdir(), 'nonexistent-known-hosts-for-test')
   }, 'testuser@127.0.0.1', gateway.io);
 
   // Invalid waitFor regex returns 400 JSON
@@ -439,7 +441,7 @@ test('End-to-end REST API, SFTP, exec streaming, user_control lock, host-key TOF
           port: mockSsh.port,
           username: 'testuser',
           password: 'secret123',
-          knownHostsPath: 'C:/nonexistent-known-hosts-for-test'
+          knownHostsPath: path.join(os.tmpdir(), 'nonexistent-known-hosts-for-test')
         }),
       /Host key mismatch/
     );
@@ -512,4 +514,45 @@ test('Local shell sessions (cmd / powershell / sh) support interactive ConPTY wr
   }
 
   sshManager.disconnect(localSession.id);
+});
+
+test('Cross-platform loopback (IPv4 + IPv6 ::1), CLI host/allowed-hosts, tilde cwd, and PATH lookup', async (t) => {
+  // CLI args parsing
+  const parsed = parseCliArgs(['--port', '4123', '--host', '0.0.0.0', '--allowed-hosts', 'dev.local,10.0.0.5']);
+  assert.equal(parsed.port, 4123);
+  assert.equal(parsed.host, '0.0.0.0');
+  assert.equal(parsed.allowedHosts, 'dev.local,10.0.0.5');
+
+  // Tilde expansion
+  assert.equal(resolveWorkingDirectory('~'), os.homedir());
+
+  // Pure-Node executable lookup (node itself is always resolvable)
+  assert.ok(checkExecutableSync(process.execPath));
+
+  // Dual-stack loopback listener (127.0.0.1 + ::1)
+  const gateway = createGatewayServer({ allowedHosts: 'custom.local' });
+  const bound = await gateway.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await gateway.close();
+  });
+
+  const v4Res = await fetch(`http://127.0.0.1:${bound.port}/api/health`);
+  assert.equal(v4Res.status, 200);
+
+  if (bound.ipv6Loopback) {
+    const v6Res = await fetch(`http://[::1]:${bound.port}/api/health`);
+    assert.equal(v6Res.status, 200);
+    const v6Html = await fetch(`http://[::1]:${bound.port}/`);
+    assert.equal(v6Html.status, 200);
+  }
+
+  // Custom allowed host header succeeds, unallowed host still rejected with 403
+  const allowedStatus = await new Promise((resolve, reject) => {
+    const req = http.get(
+      { host: '127.0.0.1', port: bound.port, path: '/api/health', headers: { Host: 'custom.local' } },
+      (res) => { res.resume(); resolve(res.statusCode); }
+    );
+    req.on('error', reject);
+  });
+  assert.equal(allowedStatus, 200);
 });

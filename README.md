@@ -29,6 +29,8 @@ npx ai-ssh-gateway
 ai-ssh-gateway [options]
 
   --port, -p <port>        Local HTTP/Web UI port (default: 3000 or PORT env)
+  --host, -H <host>        Bind address (default: 127.0.0.1 + ::1 loopback, or HOST env)
+  --allowed-hosts <list>   Comma-separated additional allowed Host headers (or ALLOWED_HOSTS env)
   --mcp                    Start MCP server over stdio (launches or attaches to Web UI on 127.0.0.1:<port>)
   --gateway-url <url>      Connect --mcp stdio mode to an existing gateway URL
   --api-key <token>        Require Bearer API key for REST API & MCP requests (or GATEWAY_API_KEY env)

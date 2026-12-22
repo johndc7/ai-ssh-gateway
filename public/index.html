@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-bs-theme="dark">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -111,7 +111,7 @@
                             <div class="material-icons text-primary mb-3 font-size-64" aria-hidden="true">terminal</div>
                             <h4 class="text-light mb-3">No Active Sessions</h4>
                             <p class="text-secondary mb-4">
-                                Open a local shell (<code>pwsh</code>, <code>powershell</code>, <code>cmd</code>), connect to an SSH / NetBird server manually, or wait for an AI agent request.
+                                Open a local shell (<span id="empty-state-shells"><code>bash</code>, <code>zsh</code>, <code>pwsh</code>, <code>cmd</code></span>), connect to an SSH / NetBird server manually, or wait for an AI agent request.
                             </p>
                             <div class="d-flex gap-2 justify-content-center flex-wrap">
                                 <button class="btn btn-outline-info px-4 d-flex align-items-center" data-bs-toggle="modal" data-bs-target="#localTerminalModal" aria-label="Open local terminal modal">
@@ -153,9 +153,7 @@
                             <div class="mb-3">
                                 <label for="modal-local-shell" class="form-label">Local Shell</label>
                                 <select id="modal-local-shell" class="form-select bg-dark text-light border-secondary">
-                                    <option value="pwsh">PowerShell 7 (pwsh)</option>
-                                    <option value="powershell">Windows PowerShell (powershell.exe)</option>
-                                    <option value="cmd">Command Prompt (cmd.exe)</option>
+                                    <option value="">Detecting available shells...</option>
                                 </select>
                             </div>
                             <div class="mb-3">
@@ -309,9 +307,7 @@
                         <div class="mb-3">
                             <label for="local-shell-select" class="form-label">Shell</label>
                             <select id="local-shell-select" class="form-select bg-dark text-light border-secondary" required>
-                                <option value="pwsh">PowerShell 7 (pwsh)</option>
-                                <option value="powershell">Windows PowerShell (powershell.exe)</option>
-                                <option value="cmd">Command Prompt (cmd.exe)</option>
+                                <option value="">Detecting available shells...</option>
                             </select>
                         </div>
                         <div class="mb-3">
@@ -320,7 +316,7 @@
                         </div>
                         <div class="mb-3">
                             <label for="local-session-name" class="form-label">Session Label (Optional)</label>
-                            <input type="text" id="local-session-name" class="form-control bg-dark text-light border-secondary" placeholder="e.g. Local PowerShell">
+                            <input type="text" id="local-session-name" class="form-control bg-dark text-light border-secondary" placeholder="e.g. Local Terminal">
                         </div>
                         <button type="submit" class="btn btn-info w-100 py-2 mt-2 fw-medium">Start Local Terminal</button>
                     </form>

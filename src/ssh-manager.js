@@ -672,10 +672,21 @@ export class SSHManager extends EventEmitter {
           }
         }
         if (authConfig.useAgent || authConfig.authType === 'agent') {
-          connectConfig.agent =
-            authConfig.agent ||
-            process.env.SSH_AUTH_SOCK ||
-            (process.platform === 'win32' ? '\\\\.\\pipe\\openssh-ssh-agent' : undefined);
+          let agentPath = authConfig.agent || process.env.SSH_AUTH_SOCK;
+          if (!agentPath) {
+            if (process.platform === 'win32') {
+              agentPath = '\\\\.\\pipe\\openssh-ssh-agent';
+            } else if (process.env.XDG_RUNTIME_DIR) {
+              const runtimeCandidates = [
+                path.join(process.env.XDG_RUNTIME_DIR, 'ssh-agent.socket'),
+                path.join(process.env.XDG_RUNTIME_DIR, 'openssh_agent'),
+                path.join(process.env.XDG_RUNTIME_DIR, 'keyring', 'ssh'),
+                path.join(process.env.XDG_RUNTIME_DIR, 'gcr', 'ssh')
+              ];
+              agentPath = runtimeCandidates.find((p) => fs.existsSync(p));
+            }
+          }
+          connectConfig.agent = agentPath;
           if (!connectConfig.agent) {
             return failBeforeReady(
               new ValidationError('SSH Agent requested, but SSH_AUTH_SOCK is not set.')

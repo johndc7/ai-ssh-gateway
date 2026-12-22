@@ -263,6 +263,20 @@ function populateLocalShellSelect(selectEl, preferredId = null) {
 function updateLocalShellDropdowns() {
     populateLocalShellSelect(document.getElementById('local-shell-select'));
     populateLocalShellSelect(document.getElementById('modal-local-shell'));
+
+    const emptyShellsEl = document.getElementById('empty-state-shells');
+    if (emptyShellsEl && Array.isArray(localShells)) {
+        const available = localShells.filter((s) => s.available);
+        if (available.length > 0) {
+            emptyShellsEl.textContent = '';
+            available.forEach((sh, idx) => {
+                if (idx > 0) emptyShellsEl.appendChild(document.createTextNode(', '));
+                const code = document.createElement('code');
+                code.textContent = sh.id;
+                emptyShellsEl.appendChild(code);
+            });
+        }
+    }
 }
 
 // UI Actions

@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'node:http';
+import net from 'node:net';
 import crypto from 'node:crypto';
 import { Server } from 'socket.io';
 import path from 'node:path';
@@ -80,13 +81,52 @@ function sendApiError(res, err) {
 export function createGatewayServer({
   sshManager = defaultSshManager,
   apiKey = process.env.GATEWAY_API_KEY || null,
+  host = process.env.HOST || '127.0.0.1',
+  allowedHosts = process.env.ALLOWED_HOSTS || '',
   logger = console
 } = {}) {
   const version = readPackageVersion();
   const uiOperatorToken = crypto.randomBytes(32).toString('hex');
 
+  const normalizedBindHost = (typeof host === 'string' && host.trim() ? host.trim() : '127.0.0.1').toLowerCase();
+  const isWildcardBind = normalizedBindHost === '0.0.0.0' || normalizedBindHost === '::' || normalizedBindHost === '[::]';
+  const extraHosts = Array.isArray(allowedHosts)
+    ? allowedHosts
+    : String(allowedHosts || '')
+        .split(',')
+        .map((h) => h.trim().toLowerCase())
+        .filter(Boolean);
+  const allowAnyHost = extraHosts.includes('*');
+  const allowedHostnames = new Set(ALLOWED_HOSTNAMES);
+  if (!isWildcardBind) {
+    allowedHostnames.add(normalizedBindHost);
+    if (normalizedBindHost.includes(':') && !normalizedBindHost.startsWith('[')) {
+      allowedHostnames.add(`[${normalizedBindHost}]`);
+    }
+  }
+  for (const h of extraHosts) {
+    if (h && h !== '*') {
+      allowedHostnames.add(h);
+      if (h.includes(':') && !h.startsWith('[')) {
+        allowedHostnames.add(`[${h}]`);
+      }
+    }
+  }
+
+  const isAllowedHostname = (hostname) => {
+    if (!hostname) return false;
+    if (allowAnyHost) return true;
+    if (allowedHostnames.has(hostname)) return true;
+    if (isWildcardBind) {
+      const unbracketed = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+      if (net.isIP(unbracketed) !== 0) return true;
+    }
+    return false;
+  };
+
   const app = express();
   const server = http.createServer(app);
+  const companionServers = [];
   const io = new Server(server);
 
   // Security headers + DNS rebinding Host validation
@@ -95,7 +135,7 @@ export function createGatewayServer({
     res.setHeader('X-Frame-Options', 'DENY');
 
     const hostname = extractHostname(req.headers.host);
-    if (!ALLOWED_HOSTNAMES.has(hostname)) {
+    if (!isAllowedHostname(hostname)) {
       return res.status(403).json({ error: 'Forbidden: Invalid Host header' });
     }
     next();
@@ -125,12 +165,18 @@ export function createGatewayServer({
     const addr = server.address();
     if (req && req.headers.host) {
       const hostHeader = req.headers.host;
-      if (ALLOWED_HOSTNAMES.has(extractHostname(hostHeader))) {
+      if (isAllowedHostname(extractHostname(hostHeader))) {
         return `http://${hostHeader}`;
       }
     }
     const port = addr && typeof addr === 'object' ? addr.port : process.env.PORT || 3000;
-    return `http://127.0.0.1:${port}`;
+    const displayHost =
+      normalizedBindHost === '0.0.0.0' || normalizedBindHost === '::' || normalizedBindHost === '[::]'
+        ? '127.0.0.1'
+        : normalizedBindHost.includes(':') && !normalizedBindHost.startsWith('[')
+          ? `[${normalizedBindHost}]`
+          : normalizedBindHost;
+    return `http://${displayHost}:${port}`;
   };
 
   const loadInstructions = (baseUrl) => {
@@ -162,7 +208,7 @@ export function createGatewayServer({
     sshManager,
     io,
     getInstructions: () => loadInstructions(),
-    uiUrl: null
+    uiUrl: () => buildBaseUrl()
   });
   const mcpRouter = createExpressMcpRouter(localBackend, { version });
   app.use('/mcp', requireAgentOrUiAuth, mcpRouter);
@@ -393,7 +439,7 @@ export function createGatewayServer({
     if (origin) {
       try {
         const parsedOrigin = new URL(origin);
-        if (!ALLOWED_HOSTNAMES.has(parsedOrigin.hostname.toLowerCase())) {
+        if (!isAllowedHostname(parsedOrigin.hostname.toLowerCase())) {
           return next(new Error('Forbidden origin'));
         }
       } catch {
@@ -522,10 +568,48 @@ export function createGatewayServer({
     });
   });
 
+  const listen = async (port = 3000, bindHost = normalizedBindHost) => {
+    const primaryHost = bindHost === 'localhost' ? '127.0.0.1' : bindHost;
+    await new Promise((resolve, reject) => {
+      const onError = (err) => reject(err);
+      server.once('error', onError);
+      server.listen(port, primaryHost, () => {
+        server.off('error', onError);
+        resolve();
+      });
+    });
+
+    const boundAddr = server.address();
+    const actualPort = boundAddr && typeof boundAddr === 'object' ? boundAddr.port : port;
+
+    // On Linux/macOS/Windows where `localhost` may resolve to IPv6 `::1`, also bind a
+    // companion IPv6 loopback listener so both http://127.0.0.1:<port> and http://[::1]:<port>
+    // (and http://localhost:<port> on IPv6-first Linux systems) work seamlessly.
+    if (bindHost === '127.0.0.1' || bindHost === 'localhost') {
+      const ipv6Server = http.createServer(app);
+      const ipv6Bound = await new Promise((resolve) => {
+        ipv6Server.once('error', () => resolve(false));
+        ipv6Server.listen({ port: actualPort, host: '::1', ipv6Only: true }, () => resolve(true));
+      });
+      if (ipv6Bound) {
+        io.attach(ipv6Server);
+        companionServers.push(ipv6Server);
+      }
+    }
+
+    return { port: actualPort, host: primaryHost, ipv6Loopback: companionServers.length > 0 };
+  };
+
   const close = async () => {
     await mcpRouter.closeAll();
     sshManager.disconnectAll();
     await new Promise((resolve) => io.close(() => resolve()));
+    for (const extraServer of companionServers.splice(0)) {
+      if (extraServer.listening) {
+        extraServer.closeAllConnections?.();
+        await new Promise((resolve) => extraServer.close(() => resolve()));
+      }
+    }
     if (server.listening) {
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(() => resolve()));
@@ -539,6 +623,7 @@ export function createGatewayServer({
     sshManager,
     uiOperatorToken,
     localBackend,
+    listen,
     close
   };
 }
@@ -561,6 +646,8 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
   const opts = {
     mcpStdio: false,
     port: Number(process.env.PORT) || 3000,
+    host: process.env.HOST || '127.0.0.1',
+    allowedHosts: process.env.ALLOWED_HOSTS || '',
     gatewayUrl: process.env.GATEWAY_URL || null,
     apiKey: process.env.GATEWAY_API_KEY || null,
     help: false
@@ -574,6 +661,14 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
       opts.port = Number(argv[++i]) || opts.port;
     } else if (arg.startsWith('--port=')) {
       opts.port = Number(arg.split('=')[1]) || opts.port;
+    } else if (arg === '--host' || arg === '-H') {
+      opts.host = argv[++i] || opts.host;
+    } else if (arg.startsWith('--host=')) {
+      opts.host = arg.split('=')[1] || opts.host;
+    } else if (arg === '--allowed-hosts') {
+      opts.allowedHosts = argv[++i] || '';
+    } else if (arg.startsWith('--allowed-hosts=')) {
+      opts.allowedHosts = arg.split('=')[1] || '';
     } else if (arg === '--gateway-url') {
       opts.gatewayUrl = argv[++i] || null;
     } else if (arg.startsWith('--gateway-url=')) {
@@ -601,6 +696,8 @@ Usage:
 
 Options:
   --port, -p <port>        Local HTTP/Web UI port (default: 3000 or PORT env)
+  --host, -H <host>        Bind address (default: 127.0.0.1 + ::1 loopback, or HOST env)
+  --allowed-hosts <list>   Comma-separated additional allowed Host headers (or ALLOWED_HOSTS env)
   --mcp                    Start MCP server over stdio (attaches to or launches Web UI on 127.0.0.1:<port>)
   --gateway-url <url>      Connect --mcp stdio mode to an existing gateway URL
   --api-key <token>        Require Bearer API key for REST API & MCP requests (or GATEWAY_API_KEY env)
@@ -617,7 +714,9 @@ Options:
   };
 
   if (opts.mcpStdio) {
-    const candidateUrl = (opts.gatewayUrl || `http://127.0.0.1:${opts.port}`).replace(/\/+$/, '');
+    const probeHost = opts.host === '0.0.0.0' || opts.host === '::' ? '127.0.0.1' : opts.host;
+    const formattedProbeHost = probeHost.includes(':') && !probeHost.startsWith('[') ? `[${probeHost}]` : probeHost;
+    const candidateUrl = (opts.gatewayUrl || `http://${formattedProbeHost}:${opts.port}`).replace(/\/+$/, '');
     if (opts.gatewayUrl || (await probeExistingGateway(candidateUrl))) {
       log(`[MCP] Connected stdio transport to running AI SSH Gateway at ${candidateUrl}`);
       const remoteBackend = createRemoteGatewayBackend({
@@ -631,12 +730,20 @@ Options:
       return;
     }
 
-    const gateway = createGatewayServer({ apiKey: opts.apiKey, logger });
-    await new Promise((resolve, reject) => {
-      gateway.server.once('error', reject);
-      gateway.server.listen(opts.port, '127.0.0.1', () => resolve());
+    const gateway = createGatewayServer({
+      apiKey: opts.apiKey,
+      host: opts.host,
+      allowedHosts: opts.allowedHosts,
+      logger
     });
-    const uiUrl = `http://127.0.0.1:${opts.port}`;
+    const bound = await gateway.listen(opts.port, opts.host);
+    const displayHost =
+      bound.host === '0.0.0.0' || bound.host === '::'
+        ? '127.0.0.1'
+        : bound.host.includes(':') && !bound.host.startsWith('[')
+          ? `[${bound.host}]`
+          : bound.host;
+    const uiUrl = `http://${displayHost}:${bound.port}`;
     log(`[MCP] AI SSH Gateway Web UI & HTTP server started at ${uiUrl} (MCP HTTP: ${uiUrl}/mcp)`);
 
     const stdioBackend = createLocalGatewayBackend({
@@ -666,12 +773,22 @@ Options:
     return;
   }
 
-  const gateway = createGatewayServer({ apiKey: opts.apiKey, logger });
-  gateway.server.listen(opts.port, '127.0.0.1', () => {
-    const uiUrl = `http://127.0.0.1:${opts.port}`;
-    log(`AI SSH Gateway running at ${uiUrl}`);
-    log(`MCP Streamable HTTP endpoint ready at ${uiUrl}/mcp`);
+  const gateway = createGatewayServer({
+    apiKey: opts.apiKey,
+    host: opts.host,
+    allowedHosts: opts.allowedHosts,
+    logger
   });
+  const bound = await gateway.listen(opts.port, opts.host);
+  const displayHost =
+    bound.host === '0.0.0.0' || bound.host === '::'
+      ? '127.0.0.1'
+      : bound.host.includes(':') && !bound.host.startsWith('[')
+        ? `[${bound.host}]`
+        : bound.host;
+  const uiUrl = `http://${displayHost}:${bound.port}`;
+  log(`AI SSH Gateway running at ${uiUrl}${bound.ipv6Loopback ? ` (also http://[::1]:${bound.port})` : ''}`);
+  log(`MCP Streamable HTTP endpoint ready at ${uiUrl}/mcp`);
 
   const shutdown = async () => {
     log('\nShutting down AI SSH Gateway...');
@@ -684,8 +801,20 @@ Options:
   return gateway;
 }
 
-const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === __filename;
-if (isDirectRun) {
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    const argvPath = fs.realpathSync(path.resolve(process.argv[1]));
+    const selfPath = fs.realpathSync(__filename);
+    return process.platform === 'win32'
+      ? argvPath.toLowerCase() === selfPath.toLowerCase()
+      : argvPath === selfPath;
+  } catch {
+    return path.resolve(process.argv[1]) === __filename;
+  }
+}
+
+if (isDirectExecution()) {
   runCli().catch((err) => {
     console.error('Fatal error starting AI SSH Gateway:', err);
     process.exit(1);

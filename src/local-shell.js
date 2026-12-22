@@ -1,10 +1,20 @@
-import { spawn, execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
+import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import * as nodePty from '@lydell/node-pty';
+
+const require = createRequire(import.meta.url);
+let nodePty = null;
+try {
+  nodePty = require('@lydell/node-pty');
+} catch {
+  // Native PTY optional binary unavailable (e.g. musl/unsupported arch or --omit=optional);
+  // spawnLocalShellStream will gracefully fall back to child_process pipes.
+  nodePty = null;
+}
 
 const IS_WIN = process.platform === 'win32';
 
@@ -64,7 +74,7 @@ const SHELL_DEFINITIONS = [
     id: 'zsh',
     label: 'Zsh',
     platforms: ['linux', 'darwin'],
-    candidates: ['/bin/zsh', '/usr/bin/zsh', 'zsh'],
+    candidates: ['/bin/zsh', '/usr/bin/zsh', '/usr/local/bin/zsh', 'zsh'],
     interactiveArgs: [],
     buildExecArgs: (command) => ['-c', command],
     conptyCrSubmit: false
@@ -80,19 +90,44 @@ const SHELL_DEFINITIONS = [
   }
 ];
 
-function checkExecutable(candidate) {
-  return new Promise((resolve) => {
-    if (!candidate) return resolve(null);
-    if (path.isAbsolute(candidate)) {
-      return resolve(fs.existsSync(candidate) ? candidate : null);
+function isExecutableFile(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    if (!IS_WIN) {
+      fs.accessSync(filePath, fs.constants.X_OK);
     }
-    const lookupCmd = IS_WIN ? 'where.exe' : 'which';
-    execFile(lookupCmd, [candidate], { timeout: 3000, windowsHide: true }, (err, stdout) => {
-      if (err) return resolve(null);
-      const firstLine = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-      resolve(firstLine || null);
-    });
-  });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function checkExecutableSync(candidate) {
+  if (!candidate || typeof candidate !== 'string') return null;
+
+  if (path.isAbsolute(candidate) || candidate.includes('/') || (IS_WIN && candidate.includes('\\'))) {
+    return isExecutableFile(candidate) ? candidate : null;
+  }
+
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const exts = IS_WIN
+    ? path.extname(candidate)
+      ? ['']
+      : (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+    : [''];
+
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const fullPath = path.join(dir, `${candidate}${ext}`);
+      if (isExecutableFile(fullPath)) {
+        return fullPath;
+      }
+    }
+  }
+
+  return null;
 }
 
 let cachedShells = null;
@@ -105,16 +140,29 @@ export async function getAvailableLocalShells({ forceRefresh = false } = {}) {
   }
 
   const relevant = SHELL_DEFINITIONS.filter((def) => def.platforms.includes(process.platform));
+
+  // On POSIX, order native Unix shells first (prioritizing the user's $SHELL if supported)
+  if (!IS_WIN) {
+    const userShellId = process.env.SHELL ? path.basename(process.env.SHELL).toLowerCase() : '';
+    const posixOrder = ['bash', 'zsh', 'sh', 'pwsh'];
+    relevant.sort((a, b) => {
+      if (a.id === userShellId && b.id !== userShellId) return -1;
+      if (b.id === userShellId && a.id !== userShellId) return 1;
+      return posixOrder.indexOf(a.id) - posixOrder.indexOf(b.id);
+    });
+  }
+
   const results = [];
 
   for (const def of relevant) {
     let resolvedPath = null;
     for (const candidate of def.candidates) {
-      resolvedPath = await checkExecutable(candidate);
+      resolvedPath = checkExecutableSync(candidate);
       if (resolvedPath) break;
     }
-    // On Windows, keep pwsh/powershell/cmd visible even if pwsh isn't installed; hide optional Git Bash if absent
-    if (!resolvedPath && IS_WIN && def.id === 'bash') {
+    // Hide optional cross-platform shells when not installed:
+    // Git Bash on Windows, and PowerShell 7 (pwsh) on Linux/macOS
+    if (!resolvedPath && ((IS_WIN && def.id === 'bash') || (!IS_WIN && def.id === 'pwsh'))) {
       continue;
     }
     results.push({
@@ -159,7 +207,13 @@ export async function resolveShellDefinition(requestedShell) {
 }
 
 export function resolveWorkingDirectory(cwd) {
-  const target = cwd && typeof cwd === 'string' && cwd.trim() ? path.resolve(cwd.trim()) : process.cwd();
+  let raw = cwd && typeof cwd === 'string' ? cwd.trim() : '';
+  if (raw === '~') {
+    raw = os.homedir();
+  } else if (raw.startsWith('~/') || raw.startsWith('~\\')) {
+    raw = path.join(os.homedir(), raw.slice(2));
+  }
+  const target = raw ? path.resolve(raw) : process.cwd();
   let stat;
   try {
     stat = fs.statSync(target);
@@ -276,23 +330,44 @@ export function spawnLocalShellStream(shellInfo, { cwd, cols = 100, rows = 30, e
     ...(env || {})
   };
 
+  if (nodePty && typeof nodePty.spawn === 'function') {
+    try {
+      const ptyProc = nodePty.spawn(shellInfo.executable, shellInfo.interactiveArgs, {
+        name: 'xterm-256color',
+        cols: Math.max(20, Number(cols) || 100),
+        rows: Math.max(5, Number(rows) || 30),
+        cwd,
+        env: mergedEnv
+      });
+      return { stream: new LocalPtyStream(ptyProc), isPty: true, pid: ptyProc.pid };
+    } catch {
+      // Fall through to child_process pipe fallback
+    }
+  }
+
+  const child = spawn(shellInfo.executable, shellInfo.interactiveArgs, {
+    cwd,
+    env: mergedEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true
+  });
+  return { stream: new FallbackChildStream(child), isPty: false, pid: child.pid };
+}
+
+function killProcessTree(proc) {
+  if (!proc) return;
+  if (!IS_WIN && proc.pid) {
+    try {
+      process.kill(-proc.pid, 'SIGTERM');
+      return;
+    } catch {
+      // Fallback to direct kill
+    }
+  }
   try {
-    const ptyProc = nodePty.spawn(shellInfo.executable, shellInfo.interactiveArgs, {
-      name: 'xterm-256color',
-      cols: Math.max(20, Number(cols) || 100),
-      rows: Math.max(5, Number(rows) || 30),
-      cwd,
-      env: mergedEnv
-    });
-    return { stream: new LocalPtyStream(ptyProc), isPty: true, pid: ptyProc.pid };
+    proc.kill();
   } catch {
-    const child = spawn(shellInfo.executable, shellInfo.interactiveArgs, {
-      cwd,
-      env: mergedEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true
-    });
-    return { stream: new FallbackChildStream(child), isPty: false, pid: child.pid };
+    // ignore
   }
 }
 
@@ -309,6 +384,7 @@ export function execLocalCommand(shellInfo, command, {
       cwd,
       env: process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: !IS_WIN,
       windowsHide: true
     });
 
@@ -322,11 +398,7 @@ export function execLocalCommand(shellInfo, command, {
     const timer = setTimeout(() => {
       if (finished) return;
       finished = true;
-      try {
-        proc.kill();
-      } catch {
-        // ignore
-      }
+      killProcessTree(proc);
       const err = new Error(`Command timed out after ${timeoutMs}ms`);
       err.statusCode = 504;
       reject(err);
@@ -337,11 +409,7 @@ export function execLocalCommand(shellInfo, command, {
       if (totalBytes > maxBuffer && !finished) {
         finished = true;
         clearTimeout(timer);
-        try {
-          proc.kill();
-        } catch {
-          // ignore
-        }
+        killProcessTree(proc);
         const err = new Error(`Command output exceeded maxBuffer (${maxBuffer} bytes)`);
         err.statusCode = 413;
         reject(err);

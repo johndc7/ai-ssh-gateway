@@ -2,6 +2,7 @@ import { spawn, execFile } from 'node:child_process';
 import { Duplex } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const CANDIDATE_PATHS = process.platform === 'win32'
@@ -13,8 +14,11 @@ const CANDIDATE_PATHS = process.platform === 'win32'
   : [
       '/usr/bin/netbird',
       '/usr/local/bin/netbird',
+      '/usr/sbin/netbird',
+      '/sbin/netbird',
       '/opt/homebrew/bin/netbird',
-      '/snap/bin/netbird'
+      '/snap/bin/netbird',
+      path.join(os.homedir(), '.local', 'bin', 'netbird')
     ];
 
 export function validateSshTarget(host, port = 22) {

@@ -29,6 +29,7 @@ function errorContent(err) {
  * Creates a backend adapter operating directly against the in-process SSHManager + Socket.IO server.
  */
 export function createLocalGatewayBackend({ sshManager, io, getInstructions, uiUrl }) {
+  const resolveUiUrl = () => (typeof uiUrl === 'function' ? uiUrl() : uiUrl || null);
   const emitAndStore = (sessionId, data) => {
     if (io) {
       io.to(sessionId).emit('terminal:data', { sessionId, data });
@@ -47,7 +48,7 @@ export function createLocalGatewayBackend({ sshManager, io, getInstructions, uiU
         sshManager.getNetbirdInfo(),
         sshManager.getLocalShellsInfo()
       ]);
-      return { ...sessions, netbird, localShells, dashboardUrl: uiUrl || null };
+      return { ...sessions, netbird, localShells, dashboardUrl: resolveUiUrl() };
     },
 
     async requestSession({ host, username, port = 22, useNetbird = false, reason = '', waitForApproval = true, timeoutMs = 120000 }) {
@@ -56,10 +57,10 @@ export function createLocalGatewayBackend({ sshManager, io, getInstructions, uiU
         io.emit('session:request', request);
       }
       if (!waitForApproval) {
-        return { status: 'pending', request, dashboardUrl: uiUrl || null };
+        return { status: 'pending', request, dashboardUrl: resolveUiUrl() };
       }
       const resolution = await sshManager.waitForRequestResolution(request.id, timeoutMs);
-      return { ...resolution, request, dashboardUrl: uiUrl || null };
+      return { ...resolution, request, dashboardUrl: resolveUiUrl() };
     },
 
     async requestLocalSession({ shell, cwd, reason = '', waitForApproval = true, timeoutMs = 120000 }) {
@@ -68,10 +69,10 @@ export function createLocalGatewayBackend({ sshManager, io, getInstructions, uiU
         io.emit('session:request', request);
       }
       if (!waitForApproval) {
-        return { status: 'pending', request, dashboardUrl: uiUrl || null };
+        return { status: 'pending', request, dashboardUrl: resolveUiUrl() };
       }
       const resolution = await sshManager.waitForRequestResolution(request.id, timeoutMs);
-      return { ...resolution, request, dashboardUrl: uiUrl || null };
+      return { ...resolution, request, dashboardUrl: resolveUiUrl() };
     },
 
     async execCommand({ sessionId, command, timeoutMs }) {
